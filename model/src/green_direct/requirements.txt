@@ -1,0 +1,19 @@
+# 绿电直连定容优化工具 · Python 依赖
+# Python >= 3.9
+#
+# 安装方式：pip install -r requirements.txt
+
+# LP 优化求解（内置 CBC，无需额外安装求解器）
+pulp>=2.7.0
+
+# 数值计算
+numpy>=1.23.0
+
+# 数据处理
+pandas>=1.5.0
+
+# Excel 读写
+openpyxl>=3.0.10
+
+# renewables.ninja 光伏数据 API（若使用 ninja_api_token 则必须安装）
+requests>=2.28.0

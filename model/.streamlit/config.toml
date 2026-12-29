@@ -1,0 +1,23 @@
+# Streamlit 视觉主题 (2026-06 升级 · 浅色版)
+# 浅薄荷绿 (mint) 作主色, 纯净白底, 极淡灰描边. 无 emoji.
+
+[theme]
+# Aurora 浅色高级版 (Linear / Vercel / Stripe 派)
+primaryColor          = "#0EA5A4"   # Teal-500 偏暗一点点, 在白底更高级
+backgroundColor       = "#FCFCFD"   # 不是纯白, 有 1% 灰 (Linear 同款)
+secondaryBackgroundColor = "#F7F8F9"   # 卡片/侧栏底, 极淡灰
+textColor             = "#0F172A"   # Slate-900, 比纯黑柔一点
+font                  = "sans serif"
+
+[server]
+# 上传 xlsx 大点 ok
+maxUploadSize         = 50
+
+# ── 跨境链路优化 (2026-10-09) ──
+# 用户都在国内, 走 Cloudflare 边缘绕到欧洲再回源, 单程 RTT 1s 量级。
+# Streamlit 靠 WebSocket 长连接, 链路一抖就卡在 "Connecting..."。
+# 默认心跳间隔偏长, 这里缩短, 让断连更快被发现和重连 (官方说明原话:
+# "if you're experiencing frequent disconnections in certain proxy setups, try adjusting this value")。
+websocketPingInterval  = 20
+# 压缩 WebSocket 帧: 跨境带宽比 CPU 贵, 表格/图表的增量更新能小一大截
+enableWebsocketCompression = true

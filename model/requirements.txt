@@ -1,0 +1,28 @@
+# 光储一体优化定容模型 — Python 依赖锁定
+# 跨平台 (Windows / macOS / Linux)
+# 装: pip3 install -r requirements.txt
+
+# 核心计算
+numpy>=2.0,<3.0
+pandas>=2.0,<3.0
+scipy>=1.10,<2.0
+numpy-financial>=1.0,<2.0
+
+# LP 求解
+pulp>=2.8,<4.0
+highspy>=1.7,<2.0          # HiGHS solver, 比 CBC 快 1.5-2×, Mac/Linux 都有 wheel
+
+# Excel 读写 (Python 引擎用 openpyxl, Excel 引擎用 xlwings)
+openpyxl>=3.1,<4.0
+# xlwings>=0.30,<1.0       # 可选: 只在用 Excel 引擎时需要; Mac 需 Office for Mac
+
+# Web 服务
+fastapi>=0.100,<1.0
+uvicorn>=0.20,<1.0
+pydantic>=2.0,<3.0
+streamlit>=1.30,<2.0
+requests>=2.30,<3.0
+
+# 给 /reference 端点把 API_REFERENCE.md 渲染成 HTML
+markdown>=3.4,<4.0
+python-docx>=1.0.0

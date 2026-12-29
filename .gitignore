@@ -1,0 +1,39 @@
+# Bundled desktop runtime & launcher binaries
+runtime/
+*.exe
+model/desktop-deps/
+
+# Runtime outputs, archives, databases & caches
+model/output/
+model/.archive/
+model/src/green_direct/output/
+model/src/green_direct/.ninja_cache/
+model/src/kaohe/out/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Python build / cache / virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Office temporary lock files & OS artifacts
+~$*.xlsx
+~$*.xlsm
+~$*.docx
+.DS_Store
+Thumbs.db
+desktop.ini
