@@ -55,13 +55,18 @@ def _solve_dispatch(prob, gap):
     return False
 
 
-def _optimize_factory(prob, assets, grid, load, sell, buy, demand_rate, gap):
+def _optimize_factory(prob, assets, grid, load, sell, buy, demand_rate, gap,
+                      timestamps=None):
     """锁定第一阶段装机和卖方收益，以工厂实际支付为第二目标。"""
     primary = prob.objective
     target = primary.valueOrDefault()
+    # 保存第一阶段完整解快照，供非零 MIP 间隙回退或校验兜底
+    snapshot = {v: v.value() for v in prob.variables()}
     for asset in assets:
         asset.fixValue()
-    prob += primary == target, 'LockSellerObjective'
+    # 卖方目标为最小化 (-利润)，使用带数值容差的不等式锁定收益不劣化，避免精确浮点等式触发数值不可行
+    tol = max(1e-8, min(1e-3, abs(target) * 1e-10))
+    prob += primary <= target + tol, 'LockSellerObjective'
 
     # Constant capacity fees do not affect dispatch. Include contract payments even
     # when the seller also exports or the direct price varies between hours.
@@ -70,7 +75,10 @@ def _optimize_factory(prob, assets, grid, load, sell, buy, demand_rate, gap):
     first_grid = np.array([x.value() for x in grid])
     first_bill = pl.value(bill)
     if demand_rate:
-        months = pd.date_range('2025-01-01', periods=len(grid), freq='h').to_period('M')
+        if timestamps is not None and len(timestamps) == len(grid):
+            months = pd.DatetimeIndex(timestamps).to_period('M')
+        else:
+            months = pd.date_range('2025-01-01', periods=len(grid), freq='h').to_period('M')
         for month in months.unique():
             idx = np.flatnonzero(months == month)
             peak = pl.LpVariable(f'FactoryPeak_{idx[0]}', lowBound=0)
@@ -81,12 +89,24 @@ def _optimize_factory(prob, assets, grid, load, sell, buy, demand_rate, gap):
 
     prob.setObjective(bill)
     try:
-        if not _solve_dispatch(prob, gap):
+        solved = _solve_dispatch(prob, gap)
+        actual = primary.valueOrDefault() if solved else None
+        final_bill = bill.valueOrDefault() if solved else None
+        # 若因非零 MIP 间隙(无热启动)导致第二阶段未优于第一阶段，则以 gap=0 重算一次；
+        # 若仍无改进则回退至第一阶段解，避免误抛 RuntimeError。
+        if (not solved or final_bill > first_bill + 0.01) and gap > 0:
+            solved = _solve_dispatch(prob, 0.0)
+            actual = primary.valueOrDefault() if solved else None
+            final_bill = bill.valueOrDefault() if solved else None
+        if not solved:
             raise RuntimeError('工厂节费阶段未取得最优解')
-        actual = primary.valueOrDefault()
-        final_bill = bill.valueOrDefault()
-        if abs(actual - target) > 0.01 or final_bill > first_bill + 0.01:
-            raise RuntimeError('项目收益锁定或工厂费用校验失败')
+        if actual > target + max(0.01, tol):
+            raise RuntimeError('项目收益锁定校验失败')
+        if final_bill > first_bill + 0.01:
+            for v, val in snapshot.items():
+                v.varValue = val
+            actual = target
+            final_bill = first_bill
         return {
             '一阶段项目目标值(元)': -target,
             '二阶段项目目标值(元)': -actual,
@@ -893,6 +913,11 @@ class GreenDirectOptimizer:
             if p.get('seller_strip_td', False):
                 buy_vec = buy_vec - p['PRICE_TD_VOL']
             if p.get('seller_two_stage', True):
+                if not _gslo:
+                    return {
+                        '状态': 'Failed',
+                        'error': 'Case 5 售电两阶段优化要求禁止储能购网充电(允许储能购网充电=0)，以保证下网电量与直供电量边界清晰',
+                    }
                 self.cb("第二阶段：锁定装机与项目收益，最小化工厂电费")
                 demand_rate = (p['CAP_DEMAND_RATE'] if not cap_fee_to_project
                                and p.get('count_demand_saving', False) else 0.0)
@@ -900,7 +925,8 @@ class GreenDirectOptimizer:
                 try:
                     stage_info, first_grid = _optimize_factory(
                         prob, [Cw, Cs, Cb] + ([Pb] if _opt_dur else []), Xg,
-                        D_u, sell_vec, buy_vec, demand_rate, gap)
+                        D_u, sell_vec, buy_vec, demand_rate, gap,
+                        timestamps=data.get('timestamps'))
                 except RuntimeError as exc:
                     return {'状态': 'Failed', 'error': str(exc)}
         else:
@@ -1331,7 +1357,9 @@ class GreenDirectOptimizer:
         # 售电价忠实标准输入: case7 自投的"卖电/上网价"= 节点(储能卖电)价 p_sell_arr(≠购电价, 免"购=售"误解);
         #   其余 case 保持各自 sell_price_vec(绿电直供售价等). 恒用真实 p_sell_arr, 绝不写入 -1 惩罚价.
         _disp_sell = np.asarray(p_sell_arr, dtype=float) if case_id == 7 else sell_price_vec
-        date_range = pd.date_range('2025-01-01', periods=T, freq='h')
+        _ts = data.get('timestamps')
+        date_range = (pd.DatetimeIndex(_ts) if _ts is not None and len(_ts) == T
+                      else pd.date_range('2025-01-01', periods=T, freq='h'))
         df_h = pd.DataFrame({
             '购电价(元/kWh)': gp,                       # 下网购电/到户综合价(标准输入"负荷下网电价/到户综合价")
             '节点电价(原始,元/kWh)': p_sell_raw,        # 真实市场节点(出清)价, 未打折 —— 供审阅, 不误导

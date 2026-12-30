@@ -123,22 +123,26 @@ def _find_header_row(raw: pd.DataFrame) -> int:
     return 1   # 兜底: 第 2 行
 
 
+def _infer_legacy_strip_td(book: pd.ExcelFile) -> bool:
+    """兼容历史项目定制工作簿：当标准参数区未显式填「售电扣输配」时，从扩展配置表兜底识别。"""
+    if '售电公司运行配置' not in book.sheet_names:
+        return False
+    config = book.parse('售电公司运行配置', usecols=[0, 1], header=None)
+    tariff = str(dict(config.values).get('结算制式', ''))
+    return '计费扣' in tariff and '固定输配另列' in tariff
+
+
 def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
     """读标准输入 xlsx → (data, params, assets_config).
 
     data:          T, D_u, alpha_wind, alpha_pv, p, spot_sell, node_price,
-                   green_direct_price, grid_buy_price, has_* 等
+                   green_direct_price, grid_buy_price, timestamps, has_* 等
     params:        costw/costs/costb, discharge_limit(=c), DEFAULT_TRANSFORMER_CAP, ...
     assets_config: {wind/pv/batt: {min, max}}
     """
     with pd.ExcelFile(xlsx_path) as book:
         raw = book.parse(sheet_name=sheet if sheet is not None else 0, header=None)
-        # 项目扩展表明确注明输入含输配且固定输配另列时才扣减，首表显式开关优先。
-        strip_td = False
-        if '售电公司运行配置' in book.sheet_names:
-            config = book.parse('售电公司运行配置', usecols=[0, 1], header=None)
-            tariff = str(dict(config.values).get('结算制式', ''))
-            strip_td = '计费扣' in tariff and '固定输配另列' in tariff
+        strip_td = _infer_legacy_strip_td(book)
 
     # ── 1. 时序表 (左 8 列) ──
     hdr = _find_header_row(raw)
@@ -195,6 +199,12 @@ def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
     green_dp   = _arr('green_direct_price')
     node_p     = _arr('node_price')
     grid_buy   = _arr('grid_buy_price')
+
+    timestamps = None
+    if 'time' in col_idx:
+        _ts = pd.to_datetime(body.iloc[:, col_idx['time']].values[valid], errors='coerce')
+        if len(_ts) == T and not pd.isna(_ts).any():
+            timestamps = pd.DatetimeIndex(_ts)
 
     # ── 秦淮安全网(防版本控制误折算, 后台静默处理) ──
     #   约定: 标准输入应传【原始市场节点电价】, 上网折扣0.7在经评内部处理.
@@ -347,6 +357,7 @@ def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
         'green_direct_price': green_dp,      # 绿电直供给负荷的售价
         'node_price': node_p,                # 余电上网价
         'grid_buy_price': grid_buy,          # 负荷下网买电价
+        'timestamps': timestamps,            # 真实时间戳 (用于跨月/闰年需量分组)
     }
 
     return data, params, assets_config
