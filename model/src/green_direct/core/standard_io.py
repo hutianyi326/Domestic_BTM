@@ -64,6 +64,8 @@ _PARAM_KEYS = {
     '绿电渗透下限':   'green_ratio',       # 占总用电量 (≥0.30, 2030→0.35)
     '上网比例上限':   'export_ratio',      # 占总可用发电 (≤0.20)
     # ── 1192 费用归属口径 (可研为准: 绿电直供豁免系统运行费/线损) ──
+    '售电扣输配': 'seller_strip_td',
+    '售电两阶段优化': 'seller_two_stage',
     '容量费归项目':   'cap_fee_to_project',  # 1=容量费压项目利润(旧); 0=归用户(默认)
     '过网费基数':     'fee_basis_code',      # 0=none可研豁免(默认) / 1=grid_import旧 / 2=storage_charge
     # ── 业主自投(case7) 容量费固定部分开关 (按变压器容量, 常数) ──
@@ -129,8 +131,14 @@ def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
     params:        costw/costs/costb, discharge_limit(=c), DEFAULT_TRANSFORMER_CAP, ...
     assets_config: {wind/pv/batt: {min, max}}
     """
-    raw = pd.read_excel(xlsx_path, sheet_name=sheet if sheet is not None else 0,
-                        header=None)
+    with pd.ExcelFile(xlsx_path) as book:
+        raw = book.parse(sheet_name=sheet if sheet is not None else 0, header=None)
+        # 项目扩展表明确注明输入含输配且固定输配另列时才扣减，首表显式开关优先。
+        strip_td = False
+        if '售电公司运行配置' in book.sheet_names:
+            config = book.parse('售电公司运行配置', usecols=[0, 1], header=None)
+            tariff = str(dict(config.values).get('结算制式', ''))
+            strip_td = '计费扣' in tariff and '固定输配另列' in tariff
 
     # ── 1. 时序表 (左 8 列) ──
     hdr = _find_header_row(raw)
@@ -215,10 +223,13 @@ def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
 
     # ── 2. 参数表 (右侧键值) ──
     side = {}
+    renewable_first = False
     ncol = raw.shape[1]
     for i in range(len(raw)):
         for kc in range(ncol - 1):
             k = raw.iloc[i, kc]
+            if isinstance(k, str) and k.strip() == '运行模式':
+                renewable_first = str(raw.iloc[i, kc + 1]).strip() == '风电优先直供'
             if isinstance(k, str) and k.strip() in _PARAM_KEYS:
                 v = raw.iloc[i, kc + 1]
                 if pd.notna(v):
@@ -273,6 +284,9 @@ def load_standard_input(xlsx_path: str, sheet=None) -> tuple[dict, dict, dict]:
         'TARGET_GREEN_RATIO': _sv('green_ratio',       0.35),  # 自发自用 ≥35% 总负荷 (2030年起新增项目口径, 默认按此更实际)
         'EXPORT_LIMIT_RATIO': _sv('export_ratio',      0.20),  # 上网 ≤20% 总发电
         # ── 1192 费用归属口径 (可研为准: 绿电直供豁免系统运行费/线损) ──
+        'renewable_first': renewable_first,
+        'seller_two_stage': bool(_sv('seller_two_stage', 1.0)),
+        'seller_strip_td': bool(_sv('seller_strip_td', float(strip_td))),
         'cap_fee_to_project':     bool(_sv('cap_fee_to_project', 0.0)),  # 默认 0=容量费归用户
         # 过网费基数: 0=none(可研豁免, 默认) / 1=grid_import(旧) / 2=storage_charge
         'proj_per_kwh_fee_basis': {0: 'none', 1: 'grid_import', 2: 'storage_charge'}.get(

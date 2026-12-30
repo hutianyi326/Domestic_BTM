@@ -86,6 +86,11 @@ def run(xlsx_path: str, out_dir: str = None, callback=print) -> dict:
         callback(f"求解失败: {res.get('状态')} {res.get('error', '')}")
         return res
 
+    stages = res.get('两阶段优化')
+    if stages:
+        callback(f"  售电公司目标值(元): {stages['一阶段项目目标值(元)']:,.2f} → "
+                 f"{stages['二阶段项目目标值(元)']:,.2f}；"
+                 f"工厂增量节费 {stages['工厂增量节费(元)']/10000:,.2f} 万元")
     # 后税经评 (税/折旧/贷款/残值/换电池) → res['经评后税']
     attach_gd_finance(res, params)
 

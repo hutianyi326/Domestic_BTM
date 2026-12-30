@@ -3,11 +3,12 @@
 绿电直连定容优化器
 版本: v1.0  日期: 20260323
 
-支持四种商业模式 (case_id):
+商业模式 (case_id):
   1 = 新政合规 EMC + 新两部制 (1192号文)
   2 = 避险保留 EMC + 老两部制
   3 = EMC 商务博弈 (第三方分润)
   4 = 固定PPA全额托管
+  5 = 售电公司，默认锁定项目收益后优化工厂电费
 
 支持四种情景 (scenario):
   baseline         = 35% 绿电渗透
@@ -38,9 +39,69 @@ def _make_cbc_solver(**kwargs):
 
 
 # ─────────────────────────────────────────────────────────────
-# 默认参数
-# ─────────────────────────────────────────────────────────────
+def _solve_dispatch(prob, gap):
+    """两阶段使用相同求解器策略，拒绝仅有可行解的超时结果。"""
+    threads = int(os.environ.get('HIGHS_THREADS', os.cpu_count() or 4))
+    options = dict(timeLimit=600, gapRel=gap, msg=False, threads=threads)
+    for factory in (pl.HiGHS, _make_cbc_solver):
+        try:
+            prob.solve(factory(**options))
+        except pl.PulpSolverError:
+            continue
+        if prob.status in (pl.LpStatusInfeasible, pl.LpStatusUnbounded):
+            return False
+        if prob.status == pl.LpStatusOptimal and prob.sol_status == pl.LpSolutionOptimal:
+            return True
+    return False
+
+
+def _optimize_factory(prob, assets, grid, load, sell, buy, demand_rate, gap):
+    """锁定第一阶段装机和卖方收益，以工厂实际支付为第二目标。"""
+    primary = prob.objective
+    target = primary.valueOrDefault()
+    for asset in assets:
+        asset.fixValue()
+    prob += primary == target, 'LockSellerObjective'
+
+    # Constant capacity fees do not affect dispatch. Include contract payments even
+    # when the seller also exports or the direct price varies between hours.
+    bill = pl.lpSum((float(b) - float(a)) * x for x, a, b in zip(grid, sell, buy))
+    bill += float(np.dot(load, sell))
+    first_grid = np.array([x.value() for x in grid])
+    first_bill = pl.value(bill)
+    if demand_rate:
+        months = pd.date_range('2025-01-01', periods=len(grid), freq='h').to_period('M')
+        for month in months.unique():
+            idx = np.flatnonzero(months == month)
+            peak = pl.LpVariable(f'FactoryPeak_{idx[0]}', lowBound=0)
+            for t in idx:
+                prob += grid[t] <= peak
+            bill += demand_rate * peak
+            first_bill += demand_rate * max(first_grid[idx])
+
+    prob.setObjective(bill)
+    try:
+        if not _solve_dispatch(prob, gap):
+            raise RuntimeError('工厂节费阶段未取得最优解')
+        actual = primary.valueOrDefault()
+        final_bill = bill.valueOrDefault()
+        if abs(actual - target) > 0.01 or final_bill > first_bill + 0.01:
+            raise RuntimeError('项目收益锁定或工厂费用校验失败')
+        return {
+            '一阶段项目目标值(元)': -target,
+            '二阶段项目目标值(元)': -actual,
+            '一阶段工厂可变电费(元)': first_bill,
+            '二阶段工厂可变电费(元)': final_bill,
+            '工厂增量节费(元)': first_bill - final_bill,
+        }, first_grid
+    finally:
+        # Downstream financial calculations must never read the buyer objective.
+        prob.setObjective(primary)
+
+
 DEFAULT_PARAMS = {
+    'seller_two_stage': True,    # Case 5；False 仅计算第一阶段
+    'seller_mip_gap': 0.005,     # 求解器相对间隙；不用于放宽收益等式
     # 成本参数
     'costw': 4000,          # 风电单位成本 (元/kW)
     'costs': 2850,          # 光伏单位成本 (元/kW)
@@ -495,8 +556,8 @@ class GreenDirectOptimizer:
                 cost_cap_fixed  = (C_grid * p['CAP_FIXED_RATE'] * 12 * (T / 8760)
                                    if cap_fixed_include else 0)
             else:
-                # 容量费归用户; 极小 pin (≈0) 仅为把 C_grid 压到 max(Xg) 报申报需量
-                cost_cap_demand = C_grid * 1e-3 * (T / 8760)
+                # 用户承担的费用不进入项目收益；申报峰值从最终下网序列读取。
+                cost_cap_demand = 0
                 cost_cap_fixed  = 0
             # 项目侧每 kWh 过网费 (可研: 绿电直供豁免 → 0)
             if fee_basis == 'storage_charge':
@@ -673,7 +734,22 @@ class GreenDirectOptimizer:
             _Mchg = dl * (eff ** 2) * max_b   # 最大充电功率 big-M
             b_su = [pl.LpVariable(f"bsu_{t}", cat='Binary') for t in range(T)]  # 1=放电时段
 
+        # 固定风光装机、禁网充且禁反送时，可按合同指定风光优先直供。
+        priority = (case_id == 5 and p.get('renewable_first', False) and _gslo
+                    and min_w == max_w and min_s == max_s
+                    and p.get('EXPORT_LIMIT_RATIO', 0.20) == 0)
+        soc_max = Cb
+        if case_id == 5:
+            # 容量衰减仅约束可用能量，不降低额定功率或投资。
+            usable = float(p.get('seller_usable_fraction', 1.0))
+            if not 0 < usable <= 1:
+                raise ValueError("储能可用容量比例须在 (0,1] 内")
+            soc_max = usable * Cb
+            prob += S[0] <= soc_max, "SOC_Initial_Up"
         for t in range(T):
+            if priority:
+                available = alpha_wind[t] * min_w + alpha_pv[t] * min_s
+                prob += r2l[t] == min(available, D_u[t]), f"DirectFirst_{t}"
             # 出力等式：实际利用 + 弃电 = 理论最大出力（与notebook一致）
             prob += Xw[t] + cur_w[t] == alpha_wind[t] * Cw, f"Wind_{t}"
             prob += Xs[t] + cur_s[t] == alpha_pv[t]   * Cs, f"PV_{t}"
@@ -719,7 +795,7 @@ class GreenDirectOptimizer:
             # SOC
             if t < T - 1:
                 prob += S[t + 1] == S[t] + eff * inj[t] - (1 / eff) * rel[t], f"SOC_{t}"
-                prob += S[t + 1] <= Cb, f"SOC_Up_{t}"
+                prob += S[t + 1] <= soc_max, f"SOC_Up_{t}"
                 prob += S[t + 1] >= 0,  f"SOC_Lo_{t}"
 
         # 初末SOC闭环 (修正: 必须把 t=T-1 这一小时的 inj/rel 计入,
@@ -806,51 +882,73 @@ class GreenDirectOptimizer:
                     _n_refuse += 1
             self.cb(f"  用户拒绝约束: {_n_refuse}/{T}h 代理购电价<{_sell_price:.3f}")
 
-        # ── 求解 ──
-        self.cb("  调用求解器...")
-        # 优先 HiGHS（纯Python，PyInstaller 友好）；失败才退到 CBC
-        # threads: HiGHS 内部多线程; ipm + parallel='on' 8760×多变量 LP 比 simplex 快 3-5×
-        _solved = False
-        _hi_threads = int(os.environ.get('HIGHS_THREADS', os.cpu_count() or 4))
-        # 算法选择: 'ipm' (interior-point) 对大规模 LP 通常快, 'simplex' 适小
-        _hi_algo = os.environ.get('HIGHS_ALGO', 'ipm')
-        try:
-            prob.solve(pl.HiGHS(
-                timeLimit=600, gapRel=0.005, msg=False,
-                threads=_hi_threads,
-                solverParams={
-                    'solver': _hi_algo,    # 'ipm' / 'simplex' / 'choose'
-                    'parallel': 'on',
-                    'presolve': 'on',
-                    'run_crossover': 'on',
-                    'primal_feasibility_tolerance': 1e-9,
-                    'dual_feasibility_tolerance': 1e-9,
-                }
-            ))
-            if prob.status == pl.LpStatusOptimal:
-                _solved = True
-        except Exception:
-            pass
-        if not _solved:
-            # 试一次 simplex 备选
+        stage_info = {}
+        if case_id == 5:
+            self.cb("第一阶段：最大化售电公司收益")
+            gap = float(p.get('seller_mip_gap', 0.005))
+            if not _solve_dispatch(prob, gap):
+                return {'状态': 'Failed', 'error': f'售电公司求解失败: {pl.LpStatus[prob.status]}'}
+            prices = data.get('grid_buy_price')
+            buy_vec = np.asarray(gp if prices is None else prices, dtype=float)
+            if p.get('seller_strip_td', False):
+                buy_vec = buy_vec - p['PRICE_TD_VOL']
+            if p.get('seller_two_stage', True):
+                self.cb("第二阶段：锁定装机与项目收益，最小化工厂电费")
+                demand_rate = (p['CAP_DEMAND_RATE'] if not cap_fee_to_project
+                               and p.get('count_demand_saving', False) else 0.0)
+                first_discharge = np.array([v.value() for v in rel])
+                try:
+                    stage_info, first_grid = _optimize_factory(
+                        prob, [Cw, Cs, Cb] + ([Pb] if _opt_dur else []), Xg,
+                        D_u, sell_vec, buy_vec, demand_rate, gap)
+                except RuntimeError as exc:
+                    return {'状态': 'Failed', 'error': str(exc)}
+        else:
+            # ── 求解 ──
+            self.cb("  调用求解器...")
+            # 优先 HiGHS（纯Python，PyInstaller 友好）；失败才退到 CBC
+            # threads: HiGHS 内部多线程; ipm + parallel='on' 8760×多变量 LP 比 simplex 快 3-5×
+            _solved = False
+            _hi_threads = int(os.environ.get('HIGHS_THREADS', os.cpu_count() or 4))
+            # 算法选择: 'ipm' (interior-point) 对大规模 LP 通常快, 'simplex' 适小
+            _hi_algo = os.environ.get('HIGHS_ALGO', 'ipm')
             try:
                 prob.solve(pl.HiGHS(
                     timeLimit=600, gapRel=0.005, msg=False,
                     threads=_hi_threads,
+                    solverParams={
+                        'solver': _hi_algo,    # 'ipm' / 'simplex' / 'choose'
+                        'parallel': 'on',
+                        'presolve': 'on',
+                        'run_crossover': 'on',
+                        'primal_feasibility_tolerance': 1e-9,
+                        'dual_feasibility_tolerance': 1e-9,
+                    }
                 ))
                 if prob.status == pl.LpStatusOptimal:
                     _solved = True
             except Exception:
                 pass
-        if not _solved:
-            prob.solve(_make_cbc_solver(msg=0, timeLimit=600, gapRel=0.02,
-                                         threads=_hi_threads))
+            if not _solved:
+                # 试一次 simplex 备选
+                try:
+                    prob.solve(pl.HiGHS(
+                        timeLimit=600, gapRel=0.005, msg=False,
+                        threads=_hi_threads,
+                    ))
+                    if prob.status == pl.LpStatusOptimal:
+                        _solved = True
+                except Exception:
+                    pass
+            if not _solved:
+                prob.solve(_make_cbc_solver(msg=0, timeLimit=600, gapRel=0.02,
+                                             threads=_hi_threads))
 
-        if prob.status != pl.LpStatusOptimal:
-            return {
-                '状态': 'Infeasible',
-                'error': f'求解失败: {pl.LpStatus[prob.status]}',
-            }
+            if prob.status != pl.LpStatusOptimal:
+                return {
+                    '状态': 'Infeasible',
+                    'error': f'求解失败: {pl.LpStatus[prob.status]}',
+                }
 
         self.cb("  求解成功，后处理...")
 
@@ -894,7 +992,9 @@ class GreenDirectOptimizer:
         abs_rate_result  = green_supply_kwh / total_gen_val if total_gen_val > 0 else 0.0
 
         # ── 年化收益 ──
-        obj_val = -pl.value(prob.objective)
+        if case_id == 5 and not cap_fee_to_project:
+            cap_g = float(max(v_Xg))
+        obj_val = -prob.objective.valueOrDefault() if case_id == 5 else -pl.value(prob.objective)
 
         # ── 财务 ──
         # LP 目标中实际扣减的年化资本 = (cap - min) × cost_annual（LP变量边界）
@@ -1126,7 +1226,7 @@ class GreenDirectOptimizer:
 
         revenue_breakdown = {
             # ── EMC（场站）收入 ──
-            '绿电直供收入':         round(_green_supply_total * _sell_price_scalar, 2),
+            '绿电直供收入':         round(float(pl.value(revenue_green)) if case_id == 5 else _green_supply_total * _sell_price_scalar, 2),
             '余电上网收入':         round(float(np.sum(v_Dg * p_sell_arr)), 2),
             '容量费节省(归场站)':   round(_cap_fee_saving, 2),
             '系统运行费节省':       round(_sys_ops_saving, 2),
@@ -1199,18 +1299,8 @@ class GreenDirectOptimizer:
             sell_price_vec = np.array(gp) * p['EMC_DISCOUNT']
             buy_price_vec  = np.array(gp) * p['EMC_DISCOUNT']
         elif case_id == 5:
-            # 纯绿电直供：绿电按 (逐时绿电直供价 或 标量P_SELL) 收费，EMC 不承担网电成本
-            _gd = data.get('green_direct_price')
-            if _gd is not None and len(_gd) == T:
-                sell_price_vec = np.asarray(_gd, dtype=float)
-            else:
-                sell_price_vec = np.full(T, float(p.get('P_SELL', 0.40)))
-            if p.get('SELL_FLOOR_GRID', False):
-                sell_price_vec = np.minimum(sell_price_vec, np.array(gp))
-            # 用户省钱口径: 到户综合价 (标准输入的负荷下网电价); 没有则 0
-            _gb = data.get('grid_buy_price')
-            buy_price_vec = (np.asarray(_gb, dtype=float)
-                             if _gb is not None and len(_gb) == T else np.zeros(T))
+            sell_price_vec = sell_vec
+            buy_price_vec = buy_vec
         elif case_id == 6:
             # 业主自投：自用按代理购电价计，上网按节点实时价计
             if data.get('has_proxy') and data['proxy_price'] is not None:
@@ -1234,7 +1324,7 @@ class GreenDirectOptimizer:
         buy_cost  = v_Xg * buy_price_vec                 # 每小时购电成本
         export_rev = v_Dg * p_sell_arr                   # 余电上网收入
         # 容量费逐小时分摊（仅需量可变部分，固定部分是园区资产不计入项目）
-        cap_fee_hr = (float(pl.value(C_grid)) * p['CAP_DEMAND_RATE'] * 12) / 8760
+        cap_fee_hr = (float(cap_g) * p['CAP_DEMAND_RATE'] * 12) / 8760
         net_rev_hr = sell_rev + export_rev - buy_cost - cap_fee_hr
 
         # ── 小时日志 ──
@@ -1262,6 +1352,21 @@ class GreenDirectOptimizer:
             '上网收入(元)': export_rev,
             '净收益(元)': net_rev_hr,
         }, index=date_range)
+        if stage_info:
+            df_h['一阶段下网(kW)'] = first_grid
+            df_h['工厂结算下网价(元/kWh)'] = buy_vec
+            df_h['一阶段放电(kW)'] = first_discharge
+            df_h['工厂电量费节省(元)'] = (first_grid - v_Xg) * (buy_vec - sell_vec)
+        if case_id == 5:
+            # Case 5 的净收益只扣项目承担的费用。
+            net = sell_rev + export_rev
+            if cap_fee_to_project:
+                net = net - (pl.value(cost_cap_demand) + pl.value(cost_cap_fixed)) / T
+            if fee_basis == 'storage_charge':
+                net = net - v_inj * (sys_op_rate + gov_fund_rate)
+            elif fee_basis != 'none':
+                net = net - v_Xg * sys_op_rate
+            df_h['净收益(元)'] = net
         # 能量流分解逐时列 (审计: 电网→储能 恒为 0)
         if _gslo:
             df_h['流_风光→负荷(kW)'] = v_r2l
@@ -1274,6 +1379,7 @@ class GreenDirectOptimizer:
 
         # 聚合规则
         agg_mean = {'购电价(元/kWh)', '节点电价(原始,元/kWh)', '售电价(元/kWh)'}
+        agg_mean.add('工厂结算下网价(元/kWh)')
         agg_rules = {c: ('mean' if c in agg_mean else 'sum') for c in df_h.columns}
         df_d = df_h.resample('D').agg(agg_rules)
         df_m = df_h.resample('ME').agg(agg_rules)
@@ -1352,6 +1458,7 @@ class GreenDirectOptimizer:
 
         return {
             '状态': 'Optimal',
+            **({'两阶段优化': stage_info} if stage_info else {}),
             'case_id': case_id,
             'case_name': CASE_NAMES.get(case_id, str(case_id)),
             'scenario': scenario,
